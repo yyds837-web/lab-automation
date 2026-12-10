@@ -700,7 +700,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _ensure_utf8_stdio() -> None:
+    """确保在非 UTF-8 终端（如英文 Windows cp1252）下安全输出中文。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     args = parse_args(argv)
     if args.apply and args.index_only:
         sys.stderr.write("错误：--apply 与 --index-only 不可同时使用。\n")

@@ -96,6 +96,7 @@ class TestOrganizePdfs(unittest.TestCase):
                 [sys.executable, str(SCRIPT_DIR / "organize_pdfs.py"), str(root), "--format", "json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(dry.returncode, 0, msg=dry.stderr)
@@ -109,6 +110,7 @@ class TestOrganizePdfs(unittest.TestCase):
                 [sys.executable, str(SCRIPT_DIR / "organize_pdfs.py"), str(root), "--apply", "--format", "json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(applied.returncode, 0, msg=applied.stderr)
@@ -133,6 +135,7 @@ class TestOrganizePdfs(unittest.TestCase):
                 [sys.executable, str(SCRIPT_DIR / "organize_pdfs.py"), str(root), "--index-only"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
