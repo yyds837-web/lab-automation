@@ -1,0 +1,13 @@
+{
+  "name": "lab-automation",
+  "displayName": "Lab Automation",
+  "version": "1.0.0",
+  "repository": "https://github.com/yyds837-web/lab-automation",
+  "description": "科研资料与实验报表自动化插件套件：提供 PDF 三级元数据提取与防覆盖归档索引（零三方依赖），以及 CSV/TSV/XLSX 表格 SHA-256 增量体检、300 DPI 中文科研出图与双表 A/B 对比报告能力。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "安全预览 papers/ 目录的 PDF 重命名与索引方案（默认 dry-run，不修改原文件）",
+    "增量巡检表格数据（CSV/TSV/XLSX）并生成 300 DPI 中文科研图表与 Markdown 总结报告",
+    "对两份实验数据表执行双表 A/B 自动对比并生成中文差异分析报告"
+  ]
+}
