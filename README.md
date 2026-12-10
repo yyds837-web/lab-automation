@@ -1,5 +1,6 @@
 # Lab Automation（Antigravity 科研自动化插件套件）
 
+[![Unit Tests](https://github.com/yyds837-web/lab-automation/actions/workflows/test.yml/badge.svg)](https://github.com/yyds837-web/lab-automation/actions/workflows/test.yml)
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB)](https://www.python.org/)
 [![PDF Organizer: Zero Deps](https://img.shields.io/badge/PDF%20Organizer-Zero%203rd--Party%20Deps-10B981)](#内含技能skills)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B)](LICENSE)
