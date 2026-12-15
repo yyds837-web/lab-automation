@@ -40,7 +40,7 @@ python .agents/plugins/lab-automation/skills/auto-data-report/scripts/auto_data_
   --only-changed
 ```
 
-### 2. 指定单表或分组列强制生成报告
+### 2. 指定单表或分组列生成报告
 
 ```powershell
 python .agents/plugins/lab-automation/skills/auto-data-report/scripts/auto_data_report.py `
@@ -50,6 +50,8 @@ python .agents/plugins/lab-automation/skills/auto-data-report/scripts/auto_data_
   --force
 ```
 
+> 说明：不加 `--only-changed` 时默认对匹配数据全量生成报告；同时传入 `--only-changed --force` 时，`--force` 会覆盖增量跳过逻辑强制重绘。
+
 产出包括：
 - `fig01_data_quality_overview.png`（缺失率与离散度 CV）
 - `fig02_numeric_distributions.png`（数值分布直方图 + 均值/中位数）
@@ -58,9 +60,16 @@ python .agents/plugins/lab-automation/skills/auto-data-report/scripts/auto_data_
 - `fig05_group_comparison.png`（单表分组均值 ± 标准差柱状图，识别到分组列或指定 `--group-by` 时生成）
 - `summary.md`、`metrics.json` 及输出根目录 `INDEX.md`
 
-### 3. 双表 A/B 对比模式
+### 3. 双表 A/B 对比模式（支持 `--dry-run` 只读预览）
 
 ```powershell
+# 先只读预览共有指标与变化幅度（不写入图表与报告）
+python .agents/plugins/lab-automation/skills/auto-data-report/scripts/auto_data_report.py `
+  --compare path/to/baseline.csv path/to/new_batch.csv `
+  --labels "历史基线" "新批次验证" `
+  --dry-run
+
+# 确认后正式生成 300 DPI 对比图与报告
 python .agents/plugins/lab-automation/skills/auto-data-report/scripts/auto_data_report.py `
   --compare path/to/baseline.csv path/to/new_batch.csv `
   --labels "历史基线" "新批次验证" `

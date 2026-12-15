@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -163,6 +166,250 @@ class TestOrganizePdfs(unittest.TestCase):
             self.assertEqual(meta.title, "Composite Microstructure")
             name = organize_pdfs.build_target_filename(meta, fallback_stem=pdf_path.stem)
             self.assertEqual(name, "2025_Sun_Composite_Microstructure.pdf")
+
+    def test_incremental_update_picks_latest_info_revision(self) -> None:
+        pdf_bytes = (
+            b"%PDF-1.7\n"
+            b"5 0 obj\n<< /Title (Old Draft Title) /Author (Old Author) /CreationDate (D:20200101) >>\nendobj\n"
+            b"trailer\n<< /Size 6 /Info 5 0 R >>\n%%EOF\n"
+            b"5 0 obj\n<< /Title (Final Revised Study) /Author (Li, Wei) /CreationDate (D:20250401) >>\nendobj\n"
+            b"trailer\n<< /Size 6 /Info 5 0 R >>\n%%EOF\n"
+        )
+        meta = organize_pdfs.extract_info_dict_metadata(pdf_bytes)
+        self.assertEqual(meta.title, "Final Revised Study")
+        self.assertEqual(meta.first_author, "Li")
+        self.assertEqual(meta.year, "2025")
+
+    def test_xmp_avoids_figure_hijacking_and_large_pdf_truncation(self) -> None:
+        # 1. 内嵌插图 XMP（Adobe Illustrator）出现在前面，主文档 XMP 在后面且含 DOI
+        fig_xmp = (
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+            b'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">'
+            b'<rdf:Description xmp:CreatorTool="Adobe Illustrator 27.0">'
+            b"<dc:title><rdf:Alt><rdf:li>Figure 1 Plot</rdf:li></rdf:Alt></dc:title>"
+            b"</rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        paper_xmp = (
+            b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+            b'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            b'xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/">'
+            b"<rdf:Description>"
+            b"<dc:title><rdf:Alt><rdf:li>Real Journal Article</rdf:li></rdf:Alt></dc:title>"
+            b"<dc:creator><rdf:Seq><rdf:li>Chen, Hao</rdf:li></rdf:Seq></dc:creator>"
+            b"<prism:coverDate>2024-09-01</prism:coverDate>"
+            b"<prism:doi>10.1000/real.2024.99</prism:doi>"
+            b"</rdf:Description></rdf:RDF></x:xmpmeta>"
+        )
+        combined = b"%PDF-1.7\n1 0 obj\n" + fig_xmp + b"\nendobj\n2 0 obj\n" + paper_xmp + b"\nendobj\n%%EOF\n"
+        meta = organize_pdfs.extract_xmp_metadata(combined)
+        self.assertEqual(meta.title, "Real Journal Article")
+        self.assertEqual(meta.first_author, "Chen")
+        self.assertEqual(meta.doi, "10.1000/real.2024.99")
+
+        # 2. 通过 Catalog /Root -> /Metadata 精准定位主文档 XMP
+        catalog_pdf = (
+            b"%PDF-1.7\n"
+            b"1 0 obj\n<< /Type /Catalog /Metadata 3 0 R >>\nendobj\n"
+            b"2 0 obj\n" + fig_xmp + b"\nendobj\n"
+            b"3 0 obj\n<< /Type /Metadata /Subtype /XML >>\nstream\n" + paper_xmp + b"\nendstream\nendobj\n"
+            b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+        )
+        meta_cat = organize_pdfs.extract_xmp_metadata(catalog_pdf)
+        self.assertEqual(meta_cat.title, "Real Journal Article")
+
+        # 3. 大文件截断：head 末尾含未闭合的 <x:xmpmeta>，tail 含完整合法 <x:xmpmeta>...</x:xmpmeta>
+        with tempfile.TemporaryDirectory() as tmp:
+            big_pdf = Path(tmp) / "large.pdf"
+            head_part = b"%PDF-1.7\n" + (b"A" * 1800) + b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF>TRUNC"
+            middle_pad = b"B" * 6000
+            tail_part = b"\n5 0 obj\n" + paper_xmp + b"\nendobj\n%%EOF\n"
+            big_pdf.write_bytes(head_part + middle_pad + tail_part)
+
+            meta_big = organize_pdfs.extract_pdf_metadata(big_pdf, max_scan_bytes=4096)
+            self.assertEqual(meta_big.title, "Real Journal Article")
+            self.assertEqual(meta_big.first_author, "Chen")
+            self.assertEqual(meta_big.doi, "10.1000/real.2024.99")
+
+    def test_info_dict_fallback_handles_angles_in_strings_and_large_dict(self) -> None:
+        padding = b"X" * 5000
+        pdf_bytes = (
+            b"%PDF-1.4\n1 0 obj\n<< "
+            b"/Keywords (" + padding + b") "
+            b"/Title (Effect of A >> B and C << D \\) Test) "
+            b"/Author (Smith, Alice) "
+            b"/CreationDate (D:20240701) "
+            b">>\nendobj\n%%EOF\n"
+        )
+        meta = organize_pdfs.extract_info_dict_metadata(pdf_bytes)
+        self.assertEqual(meta.title, "Effect of A >> B and C << D ) Test")
+        self.assertEqual(meta.first_author, "Smith")
+        self.assertEqual(meta.year, "2024")
+
+    def test_custom_index_file_computes_relative_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            papers_dir = root / "papers"
+            papers_dir.mkdir()
+            (papers_dir / "Wu2024_Catalyst.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            custom_index = root / "docs" / "catalog.md"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "organize_pdfs.py"),
+                    str(papers_dir),
+                    "--index-only",
+                    "--index-file",
+                    str(custom_index),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertTrue(custom_index.is_file())
+            md = custom_index.read_text(encoding="utf-8")
+            self.assertIn("](../papers/Wu2024_Catalyst.pdf)", md)
+
+    def test_case_insensitive_pdf_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "upper.PDF").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            sub = root / "nested"
+            sub.mkdir()
+            (sub / "mixed.Pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            (root / "ignore.txt").write_text("not pdf", encoding="utf-8")
+
+            plan_flat = organize_pdfs.plan_organization(root, recursive=False, index_only=True)
+            self.assertEqual([item["original_name"] for item in plan_flat], ["upper.PDF"])
+
+            plan_rec = organize_pdfs.plan_organization(root, recursive=True, index_only=True)
+            self.assertEqual(sorted(item["original_name"] for item in plan_rec), ["mixed.Pdf", "upper.PDF"])
+
+    def test_windows_reserved_names_case_only_rename_and_duplicate_prefix_stripping(self) -> None:
+        # 1. Windows 保留设备名防护
+        for reserved in ("CON", "nul", "COM1", "LPT9"):
+            meta_res = organize_pdfs.PdfMetadata(title=reserved)
+            fname = organize_pdfs.build_target_filename(meta_res, fallback_stem=reserved)
+            self.assertEqual(fname.lower(), f"{reserved.lower()}_doc.pdf")
+
+        # 2. 去除重复年份与第一作者前缀
+        meta_dup = organize_pdfs.PdfMetadata(
+            year="2024",
+            first_author="Zhang",
+            title="2024__Zhang_Thermal_Stability",
+        )
+        self.assertEqual(
+            organize_pdfs.build_target_filename(meta_dup, fallback_stem="fallback"),
+            "2024_Zhang_Thermal_Stability.pdf",
+        )
+
+        # 3. 仅大小写变更在 Windows 上也正确识别并完成二阶段安全改名
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lower_pdf = root / "2024_zhang_study.pdf"
+            lower_pdf.write_bytes(
+                _make_pdf_with_xmp("Study", "Zhang, Wei", "2024", "10.1000/case1")
+            )
+            plan = organize_pdfs.plan_organization(root)
+            self.assertEqual(len(plan), 1)
+            self.assertTrue(plan[0]["will_rename"])
+            self.assertEqual(plan[0]["proposed_name"], "2024_Zhang_Study.pdf")
+
+            results = organize_pdfs.execute_plan(plan, apply_rename=True)
+            self.assertTrue(results[0]["renamed"])
+            actual_names = [p.name for p in root.iterdir() if p.is_file()]
+            self.assertEqual(actual_names, ["2024_Zhang_Study.pdf"])
+
+    def test_multi_author_parsing_cn_and_en_comma_distinction(self) -> None:
+        self.assertEqual(organize_pdfs._normalize_author_surname("张三、李四、王五"), "张三")
+        self.assertEqual(organize_pdfs._normalize_author_surname("陈明，赵华"), "陈明")
+        self.assertEqual(organize_pdfs._normalize_author_surname("Zhang, Wei"), "Zhang")
+        self.assertEqual(organize_pdfs._normalize_author_surname("John Smith, Jane Doe"), "Smith")
+        self.assertEqual(organize_pdfs._normalize_author_surname("Alice Brown, Bob Green, Carl White"), "Brown")
+
+        pdf_bytes = (
+            b"%PDF-1.4\n1 0 obj\n<< /Title (Multi Author Study) "
+            b"/Author (John Smith & Jane Doe) /CreationDate (D:20240101) >>\nendobj\n%%EOF\n"
+        )
+        meta = organize_pdfs.extract_info_dict_metadata(pdf_bytes)
+        self.assertEqual(meta.authors, ["John Smith", "Jane Doe"])
+        self.assertEqual(meta.first_author, "Smith")
+
+        pdf_single = (
+            b"%PDF-1.4\n1 0 obj\n<< /Title (Single Author) "
+            b"/Author (Zhang, Wei) /CreationDate (D:20240101) >>\nendobj\n%%EOF\n"
+        )
+        meta_single = organize_pdfs.extract_info_dict_metadata(pdf_single)
+        self.assertEqual(meta_single.authors, ["Zhang, Wei"])
+        self.assertEqual(meta_single.first_author, "Zhang")
+
+    def test_utf8_bom_doi_cleanup_and_markdown_link_escaping(self) -> None:
+        bom_title = b"\xef\xbb\xbf" + "碳捕集研究".encode("utf-8")
+        pdf_bytes = (
+            b"%PDF-1.4\n1 0 obj\n<< /Title ("
+            + bom_title
+            + b") /Author (Lin, Tao) /Subject (DOI: 10.1002/(SICI)1097-0258(1998)1.) "
+            b"/CreationDate (D:20240201) >>\nendobj\n%%EOF\n"
+        )
+        meta = organize_pdfs.extract_info_dict_metadata(pdf_bytes)
+        self.assertEqual(meta.title, "碳捕集研究")
+        self.assertNotIn("\ufeff", meta.title)
+        self.assertEqual(meta.doi, "10.1002/(SICI)1097-0258(1998)1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tricky_pdf = root / "doc_[v1].pdf"
+            tricky_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+            items = [
+                {
+                    "final_path": str(tricky_pdf),
+                    "final_name": "doc_[v1].pdf",
+                    "size_kb": 1.0,
+                    "metadata": {
+                        "year": "2024",
+                        "first_author": "Lin",
+                        "title": "A | B [Test]",
+                        "doi": "10.1002/(SICI)1097-0258(1998)1.",
+                        "source": "info_dict",
+                    },
+                }
+            ]
+            md = organize_pdfs.render_index_markdown(root, items)
+            self.assertIn(r"[doc_\[v1\].pdf](", md)
+            self.assertIn(r"A \| B [Test]", md)
+            self.assertIn("https://doi.org/10.1002/%28SICI%291097-0258%281998%291)", md)
+
+    def test_apply_is_fault_tolerant_when_one_file_is_locked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1 = root / "a_locked.pdf"
+            p2 = root / "b_ok.pdf"
+            p1.write_bytes(_make_pdf_with_xmp("Locked Paper", "Wang, Lei", "2024", "10.1000/lock1"))
+            p2.write_bytes(_make_pdf_with_xmp("Normal Paper", "Zhao, Ming", "2024", "10.1000/ok2"))
+
+            orig_rename = Path.rename
+
+            def _flaky_rename(self_path: Path, target: Path):
+                if self_path.name == "a_locked.pdf":
+                    raise PermissionError("file is locked by another process")
+                return orig_rename(self_path, target)
+
+            buf = io.StringIO()
+            with mock.patch.object(Path, "rename", _flaky_rename), contextlib.redirect_stdout(buf):
+                exit_code = organize_pdfs.main([str(root), "--apply", "--format", "json"])
+
+            self.assertEqual(exit_code, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["failed_count"], 1)
+            self.assertTrue(p1.exists(), "锁定文件失败后应保留原路径")
+            self.assertTrue((root / "2024_Zhao_Normal_Paper.pdf").exists(), "其余未锁定文件应继续完成重命名")
+            index_md = (root / "INDEX.md").read_text(encoding="utf-8")
+            self.assertIn("a_locked.pdf", index_md)
+            self.assertIn("2024_Zhao_Normal_Paper.pdf", index_md)
 
 
 if __name__ == "__main__":

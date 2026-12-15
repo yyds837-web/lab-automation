@@ -26,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import statistics
 import sys
@@ -112,29 +113,41 @@ class DataSourceItem:
 
 
 def detect_workspace_root() -> Path:
-    """自适应推导工作区根目录（兼容工作区插件、全局插件与独立仓库运行）。"""
-    script_path = Path(__file__).resolve()
-    for candidate in script_path.parents:
-        if (candidate / "AGENTS.md").is_file() or (candidate / "pyproject.toml").is_file():
-            return candidate
+    """自适应推导工作区根目录（优先以调用方当前工作目录为准，兼容全局插件与跨工作区调用）。"""
     cwd = Path.cwd().resolve()
     for candidate in (cwd, *cwd.parents):
-        if (candidate / "AGENTS.md").is_file() or (candidate / ".git").exists():
+        if (
+            (candidate / "AGENTS.md").is_file()
+            or (candidate / "pyproject.toml").is_file()
+            or (candidate / ".git").exists()
+        ):
             return candidate
     return cwd
 
 
-def parse_scan_specs(raw_specs: list[str] | None) -> list[tuple[str, str]] | None:
-    """解析命令行 `--scan-dir DIR[=LABEL]` 参数列表。"""
+def parse_scan_specs(
+    raw_specs: list[str] | None,
+    root: Path | None = None,
+) -> list[tuple[str, str]] | None:
+    """解析命令行 `--scan-dir DIR[=LABEL]` 参数列表（兼容目录名中包含 `=` 的路径）。"""
     if not raw_specs:
         return None
     specs: list[tuple[str, str]] = []
+
+    def _is_existing_dir(path_text: str) -> bool:
+        cand = Path(path_text)
+        if cand.is_dir():
+            return True
+        if root is not None and not cand.is_absolute() and (root / cand).is_dir():
+            return True
+        return False
+
     for raw in raw_specs:
         text = raw.strip()
         if not text:
             continue
-        if "=" in text:
-            dir_part, label_part = text.split("=", 1)
+        if "=" in text and not _is_existing_dir(text):
+            dir_part, label_part = text.rsplit("=", 1)
             dir_clean = dir_part.strip()
             label_clean = label_part.strip() or Path(dir_clean).name or "自定义目录"
         else:
@@ -249,37 +262,153 @@ def _col_letters_to_index(cell_ref: str) -> int:
     return idx - 1
 
 
+def _xml_local_name(tag: str) -> str:
+    """提取 XML 标签或属性的本地名（去除命名空间前缀）。"""
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _extract_xlsx_rich_text(container: ET.Element) -> str:
+    """提取 `<si>` / `<is>` 中的正文文本，仅采集直接 `<t>` 与 `<r>/<t>`，显式跳过 `<rPh>` 注音节点。"""
+    parts: list[str] = []
+    for child in container:
+        lname = _xml_local_name(child.tag)
+        if lname == "t":
+            if child.text:
+                parts.append(child.text)
+        elif lname == "r":
+            for sub in child:
+                if _xml_local_name(sub.tag) == "t" and sub.text:
+                    parts.append(sub.text)
+    return "".join(parts)
+
+
+def _normalize_tabular_grid(
+    raw_grid: list[list[str]],
+    file_path: Path,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """统一清洗二维表格数据：跳过前导/全空行、裁剪尾部空白列、规范化并去重表头。"""
+    cleaned_grid: list[list[str]] = []
+    for row in raw_grid:
+        last_non_empty = -1
+        for idx, cell in enumerate(row):
+            if cell.strip():
+                last_non_empty = idx
+        if last_non_empty >= 0:
+            cleaned_grid.append(row[: last_non_empty + 1])
+
+    if not cleaned_grid:
+        raise ValueError(f"表格缺少表头或内容为空：{file_path}")
+
+    header_raw = cleaned_grid[0]
+    width = max(len(r) for r in cleaned_grid)
+    columns: list[str] = []
+    used_counts: dict[str, int] = {}
+    seen_cols: set[str] = set()
+    for i in range(width):
+        base = (header_raw[i] if i < len(header_raw) else "").strip() or f"col_{i + 1}"
+        if base not in seen_cols:
+            col_name = base
+            used_counts[base] = 1
+        else:
+            n = used_counts.get(base, 1) + 1
+            while f"{base}_{n}" in seen_cols:
+                n += 1
+            used_counts[base] = n
+            col_name = f"{base}_{n}"
+        seen_cols.add(col_name)
+        columns.append(col_name)
+
+    rows: list[dict[str, str]] = []
+    for data_row in cleaned_grid[1:]:
+        padded = data_row + [""] * (width - len(data_row))
+        if not any(cell.strip() for cell in padded):
+            continue
+        rows.append({columns[i]: padded[i] for i in range(width)})
+    return columns, rows
+
+
+def _resolve_first_xlsx_sheet(zf: zipfile.ZipFile, name_map: dict[str, str]) -> str:
+    """按 workbook.xml + workbook.xml.rels 解析首个工作表路径，失败时按工作表数字编号回退。"""
+    wb_member = name_map.get("xl/workbook.xml")
+    rels_member = name_map.get("xl/_rels/workbook.xml.rels")
+    if wb_member and rels_member:
+        try:
+            wb_root = ET.fromstring(zf.read(wb_member))
+            rels_root = ET.fromstring(zf.read(rels_member))
+            rel_targets: dict[str, str] = {}
+            for rel_el in rels_root.iter():
+                if _xml_local_name(rel_el.tag) == "Relationship":
+                    rid = rel_el.attrib.get("Id")
+                    target = rel_el.attrib.get("Target")
+                    if rid and target:
+                        rel_targets[rid] = target
+
+            for sheet_el in wb_root.iter():
+                if _xml_local_name(sheet_el.tag) != "sheet":
+                    continue
+                rid = ""
+                for attr_k, attr_v in sheet_el.attrib.items():
+                    if _xml_local_name(attr_k) == "id":
+                        rid = attr_v
+                        break
+                if rid and rid in rel_targets:
+                    raw_target = rel_targets[rid].replace("\\", "/")
+                    if raw_target.startswith("/"):
+                        resolved = posixpath.normpath(raw_target.lstrip("/"))
+                    else:
+                        resolved = posixpath.normpath(posixpath.join("xl", raw_target))
+                    member = name_map.get(resolved.lower())
+                    if member:
+                        return member
+        except ET.ParseError:
+            pass
+
+    numbered_sheets: list[tuple[int, str]] = []
+    for norm_lower, orig_name in name_map.items():
+        m = re.match(r"^xl/worksheets/sheet(\d+)\.xml$", norm_lower, re.IGNORECASE)
+        if m:
+            numbered_sheets.append((int(m.group(1)), orig_name))
+    if numbered_sheets:
+        numbered_sheets.sort(key=lambda x: (x[0], x[1].lower()))
+        return numbered_sheets[0][1]
+
+    fallback_sheets = sorted(
+        orig_name
+        for norm_lower, orig_name in name_map.items()
+        if norm_lower.startswith("xl/worksheets/") and norm_lower.endswith(".xml")
+    )
+    if fallback_sheets:
+        return fallback_sheets[0]
+
+    raise ValueError("XLSX 文件中未找到有效工作表")
+
+
 def _read_xlsx_as_rows(xlsx_path: Path) -> tuple[list[str], list[dict[str, str]]]:
     """零依赖读取标准 .xlsx 文件首个工作表，返回 (columns, rows)。"""
     with zipfile.ZipFile(xlsx_path, "r") as zf:
-        names = set(zf.namelist())
+        name_map = {n.replace("\\", "/").lower(): n for n in zf.namelist()}
         shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        ss_member = name_map.get("xl/sharedstrings.xml")
+        if ss_member:
+            ss_root = ET.fromstring(zf.read(ss_member))
             for si in ss_root.iter():
-                if si.tag.endswith("}si") or si.tag == "si":
-                    texts = [
-                        t.text or ""
-                        for t in si.iter()
-                        if t.tag.endswith("}t") or t.tag == "t"
-                    ]
-                    shared_strings.append("".join(texts))
+                if _xml_local_name(si.tag) == "si":
+                    shared_strings.append(_extract_xlsx_rich_text(si))
 
-        sheet_candidates = sorted(
-            n for n in names if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)
-        )
-        if not sheet_candidates:
-            raise ValueError(f"XLSX 文件中未找到工作表：{xlsx_path}")
+        try:
+            sheet_member = _resolve_first_xlsx_sheet(zf, name_map)
+        except ValueError as exc:
+            raise ValueError(f"XLSX 文件中未找到工作表：{xlsx_path}") from exc
 
-        sheet_root = ET.fromstring(zf.read(sheet_candidates[0]))
+        sheet_root = ET.fromstring(zf.read(sheet_member))
         raw_grid: list[list[str]] = []
         for row_el in sheet_root.iter():
-            if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+            if _xml_local_name(row_el.tag) != "row":
                 continue
             row_vals: dict[int, str] = {}
             next_col = 0
             for cell_el in row_el:
-                if not (cell_el.tag.endswith("}c") or cell_el.tag == "c"):
+                if _xml_local_name(cell_el.tag) != "c":
                     continue
                 ref = cell_el.attrib.get("r", "")
                 col_idx = _col_letters_to_index(ref) if ref else next_col
@@ -288,18 +417,17 @@ def _read_xlsx_as_rows(xlsx_path: Path) -> tuple[list[str], list[dict[str, str]]
                 val_text = ""
 
                 if cell_type == "inlineStr":
-                    val_text = "".join(
-                        t.text or ""
-                        for t in cell_el.iter()
-                        if t.tag.endswith("}t") or t.tag == "t"
+                    is_el = next(
+                        (ch for ch in cell_el if _xml_local_name(ch.tag) == "is"),
+                        None,
                     )
+                    if is_el is not None:
+                        val_text = _extract_xlsx_rich_text(is_el)
+                    else:
+                        val_text = _extract_xlsx_rich_text(cell_el)
                 else:
                     v_el = next(
-                        (
-                            ch
-                            for ch in cell_el
-                            if ch.tag.endswith("}v") or ch.tag == "v"
-                        ),
+                        (ch for ch in cell_el if _xml_local_name(ch.tag) == "v"),
                         None,
                     )
                     if v_el is not None and v_el.text is not None:
@@ -313,7 +441,9 @@ def _read_xlsx_as_rows(xlsx_path: Path) -> tuple[list[str], list[dict[str, str]]
                             val_text = "TRUE" if raw_v == "1" else "FALSE"
                         else:
                             val_text = raw_v
-                row_vals[col_idx] = val_text
+                # 忽略带样式但内容为空的单元格，避免虚增列宽或冒充表头
+                if val_text.strip() != "":
+                    row_vals[col_idx] = val_text
 
             if row_vals:
                 width = max(row_vals.keys()) + 1
@@ -322,27 +452,7 @@ def _read_xlsx_as_rows(xlsx_path: Path) -> tuple[list[str], list[dict[str, str]]
     if not raw_grid:
         raise ValueError(f"XLSX 工作表内容为空：{xlsx_path}")
 
-    header_raw = raw_grid[0]
-    width = max(len(r) for r in raw_grid)
-    columns: list[str] = []
-    used: dict[str, int] = {}
-    for i in range(width):
-        base = (header_raw[i] if i < len(header_raw) else "").strip() or f"col_{i + 1}"
-        if base in used:
-            used[base] += 1
-            col_name = f"{base}_{used[base]}"
-        else:
-            used[base] = 1
-            col_name = base
-        columns.append(col_name)
-
-    rows: list[dict[str, str]] = []
-    for data_row in raw_grid[1:]:
-        padded = data_row + [""] * (width - len(data_row))
-        if not any(cell.strip() for cell in padded):
-            continue
-        rows.append({columns[i]: padded[i] for i in range(width)})
-    return columns, rows
+    return _normalize_tabular_grid(raw_grid, xlsx_path)
 
 
 def load_tabular_raw(file_path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -357,20 +467,9 @@ def load_tabular_raw(file_path: Path) -> tuple[list[str], list[dict[str, str]]]:
     for enc in encodings:
         try:
             with file_path.open("r", encoding=enc, newline="") as f:
-                reader = csv.DictReader(f, delimiter=delimiter)
-                if not reader.fieldnames:
-                    raise ValueError(f"表格缺少表头或内容为空：{file_path}")
-                columns = [c.strip() for c in reader.fieldnames if c is not None]
-                rows: list[dict[str, str]] = []
-                for raw_row in reader:
-                    cleaned = {
-                        c: (raw_row.get(orig) or "")
-                        for orig, c in zip(reader.fieldnames, columns)
-                        if orig is not None
-                    }
-                    if any(v.strip() for v in cleaned.values()):
-                        rows.append(cleaned)
-                return columns, rows
+                reader = csv.reader(f, delimiter=delimiter)
+                raw_grid = [list(row) for row in reader]
+                return _normalize_tabular_grid(raw_grid, file_path)
         except UnicodeDecodeError as exc:
             last_error = exc
             continue
@@ -589,7 +688,15 @@ def audit_and_profile_dataset(
 
 
 def _shorten_label(text: str, max_len: int = 18) -> str:
-    return text if len(text) <= max_len else text[: max_len - 1] + "…"
+    cleaned = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    return cleaned if len(cleaned) <= max_len else cleaned[: max_len - 1] + "…"
+
+
+def _escape_md_cell(value: Any) -> str:
+    """转义 Markdown 表格单元格中的管道符与换行符，防止表格串列。"""
+    text = str(value)
+    text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("|", "\\|")
 
 
 def _rank_outcome_columns(
@@ -742,6 +849,7 @@ def generate_group_comparison_chart(
 ) -> dict[str, str]:
     """绘制 300 DPI 单表分组对比柱状图（均值 ± 标准差误差棒）。"""
     configure_plot_style()
+    figures_dir.mkdir(parents=True, exist_ok=True)
     group_col = group_summary["group_column"]
     metric_blocks = group_summary["metrics"][:4]
     n_p = len(metric_blocks)
@@ -783,10 +891,16 @@ def generate_group_comparison_chart(
 
         tops = [m + s for m, s in zip(means, stds)]
         lows = [m - s for m, s in zip(means, stds)]
-        y_max = max(tops) if tops else 1.0
+        y_max = max(0.0, max(tops)) if tops else 1.0
         y_min = min(0.0, min(lows)) if lows else 0.0
         span = max(abs(y_max - y_min), 1e-6)
-        ax.set_ylim(y_min - (span * 0.08 if y_min < 0 else 0.0), y_max + span * 0.28)
+        has_pos = any(m >= 0 for m in means)
+        has_neg = any(m < 0 for m in means)
+        bottom_pad = span * 0.28 if has_neg else (span * 0.08 if y_min < 0 else 0.0)
+        top_pad = span * 0.28 if has_pos else (span * 0.12 if y_max == 0.0 else span * 0.18)
+        ax.set_ylim(y_min - bottom_pad, y_max + top_pad)
+        if has_neg:
+            ax.axhline(0.0, color="#222222", linewidth=0.8)
 
         for bar, mean_v, std_v, cnt_v in zip(bars, means, stds, counts):
             label_y = (mean_v + std_v) + span * 0.03 if mean_v >= 0 else (mean_v - std_v) - span * 0.04
@@ -839,7 +953,10 @@ def generate_charts(
     colors_m = ["#c0392b" if r >= 20 else ("#d35400" if r > 0 else "#27ae60") for r in rates_m]
 
     ax_l = axes[0]
-    bars = ax_l.barh(labels_m, rates_m, color=colors_m, alpha=0.86, edgecolor="#333333", linewidth=0.5)
+    y_pos_m = np.arange(len(labels_m))
+    bars = ax_l.barh(y_pos_m, rates_m, color=colors_m, alpha=0.86, edgecolor="#333333", linewidth=0.5)
+    ax_l.set_yticks(y_pos_m)
+    ax_l.set_yticklabels(labels_m)
     ax_l.set_xlabel("缺失率 (%)", fontsize=11)
     ax_l.set_title("字段缺失率概览（按缺失降序，前 15 列）", fontsize=12, pad=10)
     ax_l.set_xlim(0, max(10.0, max(rates_m, default=0.0) * 1.22))
@@ -864,7 +981,10 @@ def generate_charts(
     if cv_top:
         lbl_cv = [_shorten_label(x[0], 20) for x in cv_top]
         val_cv = [x[1] for x in cv_top]
-        bars_r = ax_r.barh(lbl_cv, val_cv, color="#2980b9", alpha=0.85, edgecolor="#333333", linewidth=0.5)
+        y_pos_cv = np.arange(len(lbl_cv))
+        bars_r = ax_r.barh(y_pos_cv, val_cv, color="#2980b9", alpha=0.85, edgecolor="#333333", linewidth=0.5)
+        ax_r.set_yticks(y_pos_cv)
+        ax_r.set_yticklabels(lbl_cv)
         ax_r.set_xlabel("变异系数 CV (%)", fontsize=11)
         ax_r.set_title("核心数值字段离散度（CV = 标准差/|均值|）", fontsize=12, pad=10)
         ax_r.set_xlim(0, max(10.0, max(val_cv) * 1.38))
@@ -993,16 +1113,20 @@ def generate_charts(
                 label=f"有效样本 (n={len(sub)})",
             )
             if len(sub) >= 2 and np.std(x_vals) > 0:
-                slope, intercept = np.polyfit(x_vals, y_vals, 1)
-                x_line = np.linspace(float(np.min(x_vals)), float(np.max(x_vals)), 100)
-                ax.plot(
-                    x_line,
-                    slope * x_line + intercept,
-                    color="#c0392b",
-                    linestyle="--",
-                    linewidth=1.5,
-                    label=f"线性趋势 (r={pair_info['pearson_r']:+.3f})",
-                )
+                try:
+                    slope, intercept = np.polyfit(x_vals, y_vals, 1)
+                except (np.linalg.LinAlgError, ValueError):
+                    slope = intercept = None
+                if slope is not None and math.isfinite(slope) and math.isfinite(intercept):
+                    x_line = np.linspace(float(np.min(x_vals)), float(np.max(x_vals)), 100)
+                    ax.plot(
+                        x_line,
+                        slope * x_line + intercept,
+                        color="#c0392b",
+                        linestyle="--",
+                        linewidth=1.5,
+                        label=f"线性趋势 (r={pair_info['pearson_r']:+.3f})",
+                    )
             ax.set_xlabel(_shorten_label(cx, 24), fontsize=10)
             ax.set_ylabel(_shorten_label(cy, 24), fontsize=10)
             ax.set_title(f"{_shorten_label(cx, 16)} vs {_shorten_label(cy, 16)}", fontsize=11)
@@ -1108,7 +1232,7 @@ def render_summary_markdown(
         for c in num_profiles:
             st = c["stats"]
             lines.append(
-                f"| `{c['column']}` | {st['count']} | {c['missing_rate'] * 100:.1f}% | "
+                f"| `{_escape_md_cell(c['column'])}` | {st['count']} | {c['missing_rate'] * 100:.1f}% | "
                 f"{st['min']} | {st['q25']} | {st['median']} | {st['mean']} | {st['std']} | {st['q75']} | {st['max']} |"
             )
 
@@ -1129,7 +1253,7 @@ def render_summary_markdown(
             strength = "极强" if abs_r >= 0.8 else ("强" if abs_r >= 0.6 else ("中等" if abs_r >= 0.4 else "弱"))
             direction = "正相关" if r >= 0 else "负相关"
             lines.append(
-                f"| {idx} | `{item_c['col_x']}` | `{item_c['col_y']}` | {r:+.4f} | {strength}{direction} | {item_c['n_valid']} |"
+                f"| {idx} | `{_escape_md_cell(item_c['col_x'])}` | `{_escape_md_cell(item_c['col_y'])}` | {r:+.4f} | {strength}{direction} | {item_c['n_valid']} |"
             )
 
     lines.extend(["", "## 5. 自动生成的 300 DPI 中文图表", ""])
@@ -1146,7 +1270,7 @@ def render_summary_markdown(
         for block in group_summary["metrics"]:
             for row_g in block["groups"]:
                 lines.append(
-                    f"| `{block['metric']}` | `{row_g['group']}` | {row_g['count']} | "
+                    f"| `{_escape_md_cell(block['metric'])}` | `{_escape_md_cell(row_g['group'])}` | {row_g['count']} | "
                     f"{row_g['mean']} | {row_g['std']} | {row_g['median']} |"
                 )
         lines.append("")
@@ -1202,10 +1326,10 @@ def sync_reports_index(output_dir: Path, state: dict[str, Any], updated_at: str)
         )
         for idx, rec in enumerate(entries, start=1):
             lines.append(
-                f"| {idx} | {rec.get('source_label', '-')} | `{rec.get('rel_key', '-')}` | "
+                f"| {idx} | {_escape_md_cell(rec.get('source_label', '-'))} | `{_escape_md_cell(rec.get('rel_key', '-'))}` | "
                 f"{rec.get('total_rows', 0)}×{rec.get('total_columns', 0)} | "
                 f"{rec.get('warnings_count', 0)} | {rec.get('figures_count', 0)} | "
-                f"{rec.get('processed_at', '-')} | [查看报告]({rec.get('summary_rel', '-')}) |"
+                f"{_escape_md_cell(rec.get('processed_at', '-'))} | [查看报告]({rec.get('summary_rel', '-')}) |"
             )
     comparisons = list(state.get("comparisons", {}).values())
     comparisons.sort(key=lambda x: x.get("processed_at", ""), reverse=True)
@@ -1221,10 +1345,10 @@ def sync_reports_index(output_dir: Path, state: dict[str, Any], updated_at: str)
         )
         for idx, rec in enumerate(comparisons, start=1):
             lines.append(
-                f"| {idx} | {rec.get('label_a', '-')} (`{rec.get('rel_a', '-')}`) | "
-                f"{rec.get('label_b', '-')} (`{rec.get('rel_b', '-')}`) | "
+                f"| {idx} | {_escape_md_cell(rec.get('label_a', '-'))} (`{_escape_md_cell(rec.get('rel_a', '-'))}`) | "
+                f"{_escape_md_cell(rec.get('label_b', '-'))} (`{_escape_md_cell(rec.get('rel_b', '-'))}`) | "
                 f"{rec.get('shared_metrics_count', 0)} | {rec.get('figures_count', 0)} | "
-                f"{rec.get('processed_at', '-')} | [查看对比]({rec.get('summary_rel', '-')}) |"
+                f"{_escape_md_cell(rec.get('processed_at', '-'))} | [查看对比]({rec.get('summary_rel', '-')}) |"
             )
 
     lines.append("")
@@ -1255,6 +1379,7 @@ def compare_datasets(
     label_a: str | None = None,
     label_b: str | None = None,
     ratio_threshold: float = 5.0,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """对两份表格数据执行双表 A/B 对比统计、生成 300 DPI 中文对比图与总结报告。"""
     path_a = file_a if file_a.is_absolute() else (root / file_a)
@@ -1275,12 +1400,12 @@ def compare_datasets(
     cols_a = {
         p["column"]
         for p in metrics_a["columns"]
-        if p["is_numeric"] and not p.get("is_id_like") and not p.get("is_binary_or_constant")
+        if p["is_numeric"] and not p.get("is_id_like")
     }
     cols_b = {
         p["column"]
         for p in metrics_b["columns"]
-        if p["is_numeric"] and not p.get("is_id_like") and not p.get("is_binary_or_constant")
+        if p["is_numeric"] and not p.get("is_id_like")
     }
     shared_cols = sorted(cols_a & cols_b)
     ranked_shared = _rank_outcome_columns(shared_cols, metrics_a["columns"])
@@ -1290,6 +1415,22 @@ def compare_datasets(
         sa = pd.to_numeric(df_a[col], errors="coerce").dropna().to_numpy(dtype=float)
         sb = pd.to_numeric(df_b[col], errors="coerce").dropna().to_numpy(dtype=float)
         if len(sa) == 0 or len(sb) == 0:
+            continue
+        uniq_a = set(sa.tolist())
+        uniq_b = set(sb.tolist())
+        # 仅排除纯 0/1 二值指示列或双侧完全相同常数的列，保留单侧常数对照组与小样本连续指标
+        if (uniq_a | uniq_b).issubset({0.0, 1.0}):
+            continue
+        if (
+            len(uniq_a) == 1
+            and len(uniq_b) == 1
+            and math.isclose(
+                float(next(iter(uniq_a))),
+                float(next(iter(uniq_b))),
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        ):
             continue
         mean_a = float(np.mean(sa))
         std_a = float(np.std(sa, ddof=1)) if len(sa) >= 2 else 0.0
@@ -1316,8 +1457,31 @@ def compare_datasets(
             }
         )
 
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     comp_key = f"{rel_a}__vs__{rel_b}"
-    comp_slug = f"compare_{make_slug(rel_a)[:22]}_vs_{make_slug(rel_b)[:22]}"
+    stem_a = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]+", "_", Path(rel_a).stem).strip("_")[:18].rstrip("_") or "dataset_a"
+    stem_b = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff_-]+", "_", Path(rel_b).stem).strip("_")[:18].rstrip("_") or "dataset_b"
+    comp_hash = hashlib.md5(comp_key.encode("utf-8")).hexdigest()[:8]
+    comp_slug = f"compare_{stem_a}_vs_{stem_b}_{comp_hash}"
+
+    if dry_run:
+        return {
+            "mode": "compare",
+            "dry_run": True,
+            "run_at": now_str,
+            "label_a": name_a,
+            "label_b": name_b,
+            "rel_a": rel_a,
+            "rel_b": rel_b,
+            "comp_slug": comp_slug,
+            "shared_metrics_count": len(rows_comp),
+            "figures_count": 0,
+            "comparison_rows": rows_comp,
+            "summary_path": None,
+            "figure_paths": [],
+            "index_path": None,
+        }
+
     target_dir = output_dir / comp_slug
     figures_dir = target_dir / "figures"
     figures_dir.mkdir(parents=True, exist_ok=True)
@@ -1355,17 +1519,27 @@ def compare_datasets(
             pct_txt = f" ({row_c['pct_change']:+.1f}%)" if row_c["pct_change"] is not None else ""
             ax.set_title(f"{_shorten_label(row_c['metric'], 18)}{pct_txt}", fontsize=10.5)
             ax.grid(axis="y")
-            top_v = max(m + s for m, s in zip(means, stds))
-            low_v = min(0.0, min(m - s for m, s in zip(means, stds)))
+            tops = [m + s for m, s in zip(means, stds)]
+            lows = [m - s for m, s in zip(means, stds)]
+            top_v = max(0.0, max(tops)) if tops else 1.0
+            low_v = min(0.0, min(lows)) if lows else 0.0
             span = max(abs(top_v - low_v), 1e-6)
-            ax.set_ylim(low_v - (span * 0.08 if low_v < 0 else 0.0), top_v + span * 0.30)
+            has_pos = any(m >= 0 for m in means)
+            has_neg = any(m < 0 for m in means)
+            bottom_pad = span * 0.30 if has_neg else (span * 0.08 if low_v < 0 else 0.0)
+            top_pad = span * 0.30 if has_pos else (span * 0.12 if top_v == 0.0 else span * 0.18)
+            ax.set_ylim(low_v - bottom_pad, top_v + top_pad)
+            if has_neg:
+                ax.axhline(0.0, color="#222222", linewidth=0.8)
             for bar, m_v, s_v, n_v in zip(bars, means, stds, ns):
+                label_y = (m_v + s_v + span * 0.03) if m_v >= 0 else (m_v - s_v - span * 0.04)
+                va = "bottom" if m_v >= 0 else "top"
                 ax.text(
                     bar.get_x() + bar.get_width() / 2,
-                    m_v + s_v + span * 0.03,
+                    label_y,
                     f"{m_v:.2f}\n(n={n_v})",
                     ha="center",
-                    va="bottom",
+                    va=va,
                     fontsize=8.2,
                 )
         for extra_idx in range(n_p, len(axes_flat)):
@@ -1413,16 +1587,20 @@ def compare_datasets(
         plt.close(fig)
         generated_figs.append({"file": f2.name, "title": f"核心共有指标分布箱线与散点对比（{name_a} vs {name_b}）"})
 
-    # 对比图 3：全部共有指标均值相对变化幅度发散横条图
+    # 对比图 3：全部共有指标均值相对变化幅度发散横条图（先按绝对变化幅度取前 16，再按变化值排序展示）
     pct_rows = [r for r in rows_comp if r["pct_change"] is not None]
     if pct_rows:
-        pct_rows_sorted = sorted(pct_rows, key=lambda r: r["pct_change"])[:16]
+        top_by_magnitude = sorted(pct_rows, key=lambda r: (-abs(r["pct_change"]), r["metric"]))[:16]
+        pct_rows_sorted = sorted(top_by_magnitude, key=lambda r: r["pct_change"])
         labels_p = [_shorten_label(r["metric"], 22) for r in pct_rows_sorted]
         vals_p = [r["pct_change"] for r in pct_rows_sorted]
         colors_p = ["#27ae60" if v >= 0 else "#c0392b" for v in vals_p]
         fig_h = max(4.4, 0.42 * len(vals_p) + 1.8)
         fig, ax = plt.subplots(figsize=(9.6, fig_h), dpi=300)
-        bars = ax.barh(labels_p, vals_p, color=colors_p, alpha=0.84, edgecolor="#222222", linewidth=0.55)
+        y_pos_p = np.arange(len(labels_p))
+        bars = ax.barh(y_pos_p, vals_p, color=colors_p, alpha=0.84, edgecolor="#222222", linewidth=0.55)
+        ax.set_yticks(y_pos_p)
+        ax.set_yticklabels(labels_p)
         ax.axvline(0.0, color="#222222", linewidth=1.0)
         max_abs = max(abs(v) for v in vals_p) if vals_p else 10.0
         pad = max(8.0, max_abs * 1.28)
@@ -1441,7 +1619,6 @@ def compare_datasets(
         plt.close(fig)
         generated_figs.append({"file": f3.name, "title": f"共有指标均值变化幅度总览（{name_a} → {name_b}）"})
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     md_lines = [
         f"# 双表 A/B 数据对比与图表总结报告：{name_a} vs {name_b}",
         "",
@@ -1461,14 +1638,14 @@ def compare_datasets(
     else:
         md_lines.extend(
             [
-                f"| 指标 | {name_a} 均值±标准差 (n) | {name_b} 均值±标准差 (n) | 均值变化 Δ | 相对变化 (%) | 中位数变化 Δ |",
+                f"| 指标 | {_escape_md_cell(name_a)} 均值±标准差 (n) | {_escape_md_cell(name_b)} 均值±标准差 (n) | 均值变化 Δ | 相对变化 (%) | 中位数变化 Δ |",
                 "| :--- | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
         for r in rows_comp:
             pct_str = f"{r['pct_change']:+.2f}%" if r["pct_change"] is not None else "-"
             md_lines.append(
-                f"| `{r['metric']}` | {r['mean_a']} ± {r['std_a']} ({r['n_a']}) | "
+                f"| `{_escape_md_cell(r['metric'])}` | {r['mean_a']} ± {r['std_a']} ({r['n_a']}) | "
                 f"{r['mean_b']} ± {r['std_b']} ({r['n_b']}) | {r['delta_mean']:+.4f} | "
                 f"{pct_str} | {r['delta_median']:+.4f} |"
             )
@@ -1537,11 +1714,13 @@ def compare_datasets(
 
     return {
         "mode": "compare",
+        "dry_run": False,
         "run_at": now_str,
         "label_a": name_a,
         "label_b": name_b,
         "rel_a": rel_a,
         "rel_b": rel_b,
+        "comp_slug": comp_slug,
         "shared_metrics_count": len(rows_comp),
         "figures_count": len(generated_figs),
         "summary_path": str(summary_path),
@@ -1781,12 +1960,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="强制重绘并更新全部匹配文件的图表与总结",
+        help="强制重绘并更新全部匹配文件的图表与总结（与 --only-changed 同时传入时覆盖跳过逻辑）",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="只读预览将要处理或跳过的文件，不写入磁盘",
+        help="只读预览将要处理、跳过或对比的内容，不写入磁盘（支持巡检与 --compare）",
     )
     parser.add_argument(
         "--ratio",
@@ -1852,9 +2031,25 @@ def main(argv: list[str] | None = None) -> int:
             label_a=args.labels[0] if args.labels else None,
             label_b=args.labels[1] if args.labels else None,
             ratio_threshold=args.ratio,
+            dry_run=args.dry_run,
         )
         if args.format == "json":
             sys.stdout.write(json.dumps(comp_res, ensure_ascii=False, indent=2) + "\n")
+        elif args.dry_run:
+            preview_lines = [
+                f"# 双表 A/B 对比只读预览 (dry-run)：{comp_res['label_a']} vs {comp_res['label_b']}",
+                "",
+                f"- **基准数据（A）**：`{comp_res['rel_a']}`",
+                f"- **对比数据（B）**：`{comp_res['rel_b']}`",
+                f"- **共有可比数值指标**：{comp_res['shared_metrics_count']} 个（未写入任何文件）",
+                "",
+            ]
+            for r in comp_res.get("comparison_rows", [])[:15]:
+                pct_str = f"{r['pct_change']:+.2f}%" if r["pct_change"] is not None else "-"
+                preview_lines.append(
+                    f"- `{r['metric']}`：{r['mean_a']} (n={r['n_a']}) → {r['mean_b']} (n={r['n_b']})，变化 {pct_str}"
+                )
+            sys.stdout.write("\n".join(preview_lines) + "\n")
         else:
             sys.stdout.write(
                 f"# 双表 A/B 对比完成：{comp_res['label_a']} vs {comp_res['label_b']}\n\n"
@@ -1869,7 +2064,7 @@ def main(argv: list[str] | None = None) -> int:
         root=root,
         output_dir=output_dir,
         custom_inputs=args.inputs,
-        scan_specs=parse_scan_specs(args.scan_dirs),
+        scan_specs=parse_scan_specs(args.scan_dirs, root=root),
         only_changed=args.only_changed,
         force=args.force,
         dry_run=args.dry_run,

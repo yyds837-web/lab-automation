@@ -12,7 +12,7 @@
 - **安全优先的批处理设计**：PDF 整理默认运行于 `dry-run` 只读预览模式，重名自动追加序号绝不覆盖；数据报表严格只读原始表格文件。
 - **内置零依赖解析器**：`pdf-organizer` 100% 仅依赖 Python 3.12+ 标准库；`auto-data-report` 内置标准库 OpenXML 解析器，无需安装 `openpyxl` 即可直读 `.xlsx`。
 - **支持周期性增量巡检与双表 A/B 对比**：通过 `.state.json` 记录 SHA-256，增量跳过未变化数据；内置单表分组均值±标准差柱状图（`fig05`）与双表 A/B 批次对比面板。
-- **开箱即用与全套单元测试**：遵循标准 Antigravity 插件结构（`plugin.json` + `skills/` + `rules/` + `assets/`），配套 14 项自动化单元测试，支持工作区级与全局级部署。
+- **开箱即用与全套单元测试**：遵循标准 Antigravity 插件结构（`plugin.json` + `skills/` + `rules/` + `assets/`），配套 33 项自动化单元测试，支持工作区级与全局级部署。
 
 ## 内含技能（Skills）
 

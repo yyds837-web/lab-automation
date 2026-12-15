@@ -114,7 +114,11 @@ class TestLabAutomationBundle(unittest.TestCase):
             self.assertTrue((skills_root / skill_name / "scripts").is_dir())
 
     def test_no_private_workspace_leaks_in_plugin_bundle(self) -> None:
+        skip_dirs = {".venv", "__pycache__"}
         for file_path in PLUGIN_ROOT.rglob("*"):
+            rel_parts = file_path.relative_to(PLUGIN_ROOT).parts
+            if any(part in skip_dirs or part.startswith(".") for part in rel_parts[:-1]):
+                continue
             if not file_path.is_file():
                 continue
             if file_path.suffix.lower() not in {".py", ".md", ".json", ".svg"}:
